@@ -779,18 +779,8 @@ export const App: React.FC = () => {
       );
       setSplashStatus('Preparing interface…');
       setReady(true);
-
-      // Give React + Chromium two frames + a short settle beat to paint behind the splash overlay
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => {
-          window.setTimeout(() => {
-            if (!cancelled) {
-              setSplashStatus('Ready');
-              setSplashReady(true);
-            }
-          }, 220);
-        });
-      });
+      setSplashStatus('Ready');
+      setSplashReady(true);
     })();
     return () => {
       cancelled = true;
@@ -1827,7 +1817,6 @@ export const App: React.FC = () => {
 
   return (
     <>
-      <SplashScreen ready={splashReady} status={splashStatus} />
       {ready && (
     <div className="potion-shell" data-potion-layout={isDockLayout ? 'dock' : 'classic'}>
       <TopBar

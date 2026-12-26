@@ -480,38 +480,91 @@ pub async fn search_media(category: &str, query: &str, api_keys: Value) -> Resul
 pub async fn ai_chat(payload: Value) -> Result<Value, String> {
     let provider = payload.get("provider").and_then(|v| v.as_str()).unwrap_or("openai");
     let api_key = payload.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let model = payload.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    let model = payload.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
     let base_url = payload.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("").trim();
     let system_prompt = payload.get("systemPrompt").and_then(|v| v.as_str()).unwrap_or("");
-    let messages = payload.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let tools = payload.get("tools").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let raw_messages = payload.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let raw_tools = payload.get("tools").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+
+    let valid_messages: Vec<Value> = raw_messages
+        .into_iter()
+        .filter(|m| {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if role == "tool" {
+                return m.get("toolCallId").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+                    || m.get("toolName").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+            }
+            if role == "assistant" {
+                let has_tc = m.get("toolCalls").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+                if has_tc {
+                    return true;
+                }
+            }
+            m.get("content").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false)
+        })
+        .collect();
+
+    if valid_messages.is_empty() {
+        return Err("Empty message.".to_string());
+    }
 
     if provider != "custom" && api_key.is_empty() {
         return Err(format!("Add your {} API key in Settings → AI Assistant.", provider.to_uppercase()));
     }
 
+    let clean_tools: Vec<Value> = raw_tools
+        .into_iter()
+        .filter(|t| {
+            t.get("name").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+                && t.get("parameters").is_some()
+        })
+        .collect();
+
     let client = http_client()?;
 
+    // 1. Anthropic Claude Messages API
     if provider == "claude" {
         let model_id = if model.is_empty() { "claude-3-5-sonnet-latest" } else { model };
-        let claude_msgs: Vec<Value> = messages.into_iter().map(|m| {
-            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-            if role == "tool" {
-                json!({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": m.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("tool_0"),
-                        "content": m.get("content").and_then(|v| v.as_str()).unwrap_or("")
-                    }]
-                })
-            } else {
+        let claude_msgs: Vec<Value> = valid_messages
+            .into_iter()
+            .map(|m| {
+                let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                if role == "tool" {
+                    return json!({
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": m.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("tool_0"),
+                            "content": m.get("content").and_then(|v| v.as_str()).unwrap_or("")
+                        }]
+                    });
+                }
+                if role == "assistant" {
+                    if let Some(tcs) = m.get("toolCalls").and_then(|v| v.as_array()) {
+                        if !tcs.is_empty() {
+                            let mut blocks: Vec<Value> = Vec::new();
+                            let txt = m.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                            if !txt.is_empty() {
+                                blocks.push(json!({ "type": "text", "text": txt }));
+                            }
+                            for tc in tcs {
+                                blocks.push(json!({
+                                    "type": "tool_use",
+                                    "id": tc.get("id").and_then(|v| v.as_str()).unwrap_or("tc_0"),
+                                    "name": tc.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                                    "input": tc.get("arguments").cloned().unwrap_or_else(|| json!({}))
+                                }));
+                            }
+                            return json!({ "role": "assistant", "content": blocks });
+                        }
+                    }
+                }
                 json!({
                     "role": if role == "assistant" { "assistant" } else { "user" },
-                    "content": m.get("content").and_then(|v| v.as_str()).unwrap_or("")
+                    "content": m.get("content").and_then(|v| v.as_str()).unwrap_or("").trim()
                 })
-            }
-        }).collect();
+            })
+            .collect();
 
         let mut body = json!({
             "model": model_id,
@@ -521,14 +574,17 @@ pub async fn ai_chat(payload: Value) -> Result<Value, String> {
         if !system_prompt.is_empty() {
             body["system"] = json!(system_prompt);
         }
-        if !tools.is_empty() {
-            let tlist: Vec<Value> = tools.into_iter().map(|t| {
-                json!({
-                    "name": t.get("name"),
-                    "description": t.get("description").unwrap_or(&json!("")),
-                    "input_schema": t.get("parameters")
+        if !clean_tools.is_empty() {
+            let tlist: Vec<Value> = clean_tools
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "name": t.get("name"),
+                        "description": t.get("description").unwrap_or(&json!("")),
+                        "input_schema": t.get("parameters")
+                    })
                 })
-            }).collect();
+                .collect();
             body["tools"] = Value::Array(tlist);
         }
 
@@ -541,41 +597,181 @@ pub async fn ai_chat(payload: Value) -> Result<Value, String> {
             .await
             .map_err(|e| e.to_string())?;
         let status = resp.status();
-        let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
         if !status.is_success() {
-            let msg = data.pointer("/error/message").and_then(|v| v.as_str()).unwrap_or("Claude request failed");
-            return Err(msg.to_string());
+            let msg = data
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| format!("Claude HTTP {}", status.as_u16()));
+            return Err(msg);
         }
         let blocks = data.get("content").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let reply = blocks.iter()
+        let reply = blocks
+            .iter()
             .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
             .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
             .collect::<Vec<_>>()
-            .join("\n");
-        let tool_calls: Vec<Value> = blocks.iter()
+            .join("\n")
+            .trim()
+            .to_string();
+        let tool_calls: Vec<Value> = blocks
+            .iter()
             .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
-            .map(|b| json!({
-                "id": b.get("id").unwrap_or(&json!("")),
-                "name": b.get("name").unwrap_or(&json!("")),
-                "arguments": b.get("input").unwrap_or(&json!({}))
-            }))
+            .map(|b| {
+                json!({
+                    "id": b.get("id").and_then(|v| v.as_str()).unwrap_or("tc_0"),
+                    "name": b.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    "arguments": b.get("input").cloned().unwrap_or_else(|| json!({}))
+                })
+            })
             .collect();
-        return Ok(json!({ "reply": reply, "model": model_id, "toolCalls": tool_calls }));
+        let final_reply = if reply.is_empty() && tool_calls.is_empty() {
+            "(No response)".to_string()
+        } else {
+            reply
+        };
+        let mut out = json!({ "reply": final_reply, "model": model_id });
+        if !tool_calls.is_empty() {
+            out["toolCalls"] = Value::Array(tool_calls);
+        }
+        return Ok(out);
     }
 
-    // OpenAI / OpenRouter / Custom OpenAI-compatible
+    // 2. Google Gemini native generateContent API
+    if provider == "gemini" {
+        let model_id = if model.is_empty() { "gemini-2.5-flash" } else { model };
+        let mut u = Url::parse(&format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+        ))
+        .map_err(|e| e.to_string())?;
+        u.query_pairs_mut().append_pair("key", api_key);
+
+        let contents: Vec<Value> = valid_messages
+            .into_iter()
+            .map(|m| {
+                let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                if role == "tool" {
+                    return json!({
+                        "role": "user",
+                        "parts": [{
+                            "functionResponse": {
+                                "name": m.get("toolName").and_then(|v| v.as_str()).unwrap_or("tool"),
+                                "response": { "result": m.get("content").and_then(|v| v.as_str()).unwrap_or("") }
+                            }
+                        }]
+                    });
+                }
+                if role == "assistant" {
+                    if let Some(tcs) = m.get("toolCalls").and_then(|v| v.as_array()) {
+                        if !tcs.is_empty() {
+                            let mut parts: Vec<Value> = Vec::new();
+                            let txt = m.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                            if !txt.is_empty() {
+                                parts.push(json!({ "text": txt }));
+                            }
+                            for tc in tcs {
+                                parts.push(json!({
+                                    "functionCall": {
+                                        "name": tc.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "args": tc.get("arguments").cloned().unwrap_or_else(|| json!({}))
+                                    }
+                                }));
+                            }
+                            return json!({ "role": "model", "parts": parts });
+                        }
+                    }
+                }
+                json!({
+                    "role": if role == "assistant" { "model" } else { "user" },
+                    "parts": [{ "text": m.get("content").and_then(|v| v.as_str()).unwrap_or("").trim() }]
+                })
+            })
+            .collect();
+
+        let mut body = json!({ "contents": contents });
+        if !system_prompt.is_empty() {
+            body["systemInstruction"] = json!({ "parts": [{ "text": system_prompt }] });
+        }
+        if !clean_tools.is_empty() {
+            let decls: Vec<Value> = clean_tools
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "name": t.get("name"),
+                        "description": t.get("description").unwrap_or(&json!("")),
+                        "parameters": t.get("parameters")
+                    })
+                })
+                .collect();
+            body["tools"] = json!([{ "functionDeclarations": decls }]);
+        }
+
+        let resp = client.post(u).json(&body).send().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            let msg = data
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| format!("Gemini HTTP {}", status.as_u16()));
+            return Err(msg);
+        }
+        let parts = data
+            .pointer("/candidates/0/content/parts")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let reply = parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+        let tool_calls: Vec<Value> = parts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| {
+                let fc = p.get("functionCall")?;
+                let name = fc.get("name")?.as_str()?;
+                Some(json!({
+                    "id": format!("gem_{}_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0), idx),
+                    "name": name,
+                    "arguments": fc.get("args").cloned().unwrap_or_else(|| json!({}))
+                }))
+            })
+            .collect();
+        let final_reply = if reply.is_empty() && tool_calls.is_empty() {
+            "(No response)".to_string()
+        } else {
+            reply
+        };
+        let mut out = json!({ "reply": final_reply, "model": model_id });
+        if !tool_calls.is_empty() {
+            out["toolCalls"] = Value::Array(tool_calls);
+        }
+        return Ok(out);
+    }
+
+    // 3. OpenAI / OpenRouter / Custom OpenAI-compatible
     let (endpoint, model_id) = match provider {
         "openrouter" => (
             "https://openrouter.ai/api/v1/chat/completions".to_string(),
             if model.is_empty() { "openai/gpt-4o-mini" } else { model },
         ),
-        "gemini" => (
-            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".to_string(),
-            if model.is_empty() { "gemini-2.0-flash" } else { model },
-        ),
         "custom" => {
-            let base = if base_url.is_empty() { "http://127.0.0.1:11434/v1" } else { base_url.trim_end_matches('/') };
-            (format!("{base}/chat/completions"), if model.is_empty() { "llama3.2" } else { model })
+            if base_url.is_empty() {
+                return Err("Enter a Base URL for your Custom AI provider in Settings → AI Assistant.".to_string());
+            }
+            let base = base_url.trim_end_matches('/');
+            let ep = if base.ends_with("/chat/completions") {
+                base.to_string()
+            } else {
+                format!("{base}/chat/completions")
+            };
+            (ep, if model.is_empty() { "llama3.2" } else { model })
         }
         _ => (
             "https://api.openai.com/v1/chat/completions".to_string(),
@@ -587,69 +783,138 @@ pub async fn ai_chat(payload: Value) -> Result<Value, String> {
     if !system_prompt.is_empty() {
         oai_msgs.push(json!({ "role": "system", "content": system_prompt }));
     }
-    for m in messages {
+    for m in valid_messages {
         let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
         if role == "tool" {
             oai_msgs.push(json!({
                 "role": "tool",
-                "tool_call_id": m.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("tool_0"),
+                "tool_call_id": m.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("call_0"),
                 "content": m.get("content").and_then(|v| v.as_str()).unwrap_or("")
+            }));
+        } else if role == "assistant" {
+            if let Some(tcs) = m.get("toolCalls").and_then(|v| v.as_array()) {
+                if !tcs.is_empty() {
+                    let calls_json: Vec<Value> = tcs
+                        .iter()
+                        .map(|tc| {
+                            let args_str = serde_json::to_string(
+                                &tc.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                            )
+                            .unwrap_or_else(|_| "{}".to_string());
+                            json!({
+                                "id": tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0"),
+                                "type": "function",
+                                "function": {
+                                    "name": tc.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                                    "arguments": args_str
+                                }
+                            })
+                        })
+                        .collect();
+                    let txt = m.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    oai_msgs.push(json!({
+                        "role": "assistant",
+                        "content": if txt.is_empty() { Value::Null } else { json!(txt) },
+                        "tool_calls": calls_json
+                    }));
+                    continue;
+                }
+            }
+            oai_msgs.push(json!({
+                "role": "assistant",
+                "content": m.get("content").and_then(|v| v.as_str()).unwrap_or("").trim()
             }));
         } else {
             oai_msgs.push(json!({
-                "role": role,
-                "content": m.get("content").and_then(|v| v.as_str()).unwrap_or("")
+                "role": "user",
+                "content": m.get("content").and_then(|v| v.as_str()).unwrap_or("").trim()
             }));
         }
     }
 
-    let mut body = json!({
-        "model": model_id,
-        "messages": oai_msgs
-    });
-    if !tools.is_empty() {
-        let tlist: Vec<Value> = tools.into_iter().map(|t| {
-            json!({
-                "type": "function",
-                "function": {
-                    "name": t.get("name"),
-                    "description": t.get("description").unwrap_or(&json!("")),
-                    "parameters": t.get("parameters")
-                }
-            })
-        }).collect();
-        body["tools"] = Value::Array(tlist);
+    let send_oai = |include_tools: bool| {
+        let mut body = json!({
+            "model": model_id,
+            "messages": oai_msgs
+        });
+        if include_tools && !clean_tools.is_empty() {
+            let tlist: Vec<Value> = clean_tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.get("name"),
+                            "description": t.get("description").unwrap_or(&json!("")),
+                            "parameters": t.get("parameters")
+                        }
+                    })
+                })
+                .collect();
+            body["tools"] = Value::Array(tlist);
+            body["tool_choice"] = json!("auto");
+        }
+        let mut req = client.post(&endpoint).json(&body);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key);
+        }
+        if provider == "openrouter" {
+            req = req
+                .header("HTTP-Referer", "https://potion.app")
+                .header("X-Title", "Potion Notes");
+        }
+        req.send()
+    };
+
+    let mut resp = send_oai(!clean_tools.is_empty()).await.map_err(|e| e.to_string())?;
+    let mut status = resp.status();
+    let mut data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+
+    // Graceful fallback if a custom/OpenRouter model rejects tool calling
+    if !status.is_success() && !clean_tools.is_empty() && (status.as_u16() == 400 || status.as_u16() == 422) {
+        resp = send_oai(false).await.map_err(|e| e.to_string())?;
+        status = resp.status();
+        data = resp.json().await.unwrap_or_else(|_| json!({}));
     }
 
-    let mut req = client.post(&endpoint).json(&body);
-    if !api_key.is_empty() {
-        req = req.bearer_auth(api_key);
-    }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    let status = resp.status();
-    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let msg = data.pointer("/error/message").and_then(|v| v.as_str()).unwrap_or("AI request failed");
-        return Err(msg.to_string());
+        let msg = data
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{provider} HTTP {}", status.as_u16()));
+        return Err(msg);
     }
+
     let msg_obj = data.pointer("/choices/0/message").unwrap_or(&Value::Null);
-    let reply = msg_obj.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let reply = msg_obj.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let tool_calls: Vec<Value> = msg_obj
         .get("tool_calls")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .map(|tc| {
+        .enumerate()
+        .filter_map(|(idx, tc)| {
+            let name = tc.pointer("/function/name")?.as_str()?;
             let args_raw = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
             let args: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
-            json!({
-                "id": tc.get("id").unwrap_or(&json!("")),
-                "name": tc.pointer("/function/name").unwrap_or(&json!("")),
+            Some(json!({
+                "id": tc.get("id").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| format!("call_{idx}")),
+                "name": name,
                 "arguments": args
-            })
+            }))
         })
         .collect();
 
-    Ok(json!({ "reply": reply, "model": model_id, "toolCalls": tool_calls }))
+    let final_reply = if reply.is_empty() && tool_calls.is_empty() {
+        "(No response)".to_string()
+    } else {
+        reply
+    };
+    let mut out = json!({ "reply": final_reply, "model": model_id });
+    if !tool_calls.is_empty() {
+        out["toolCalls"] = Value::Array(tool_calls);
+    }
+    Ok(out)
 }
