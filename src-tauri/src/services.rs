@@ -333,60 +333,144 @@ pub async fn search_media(category: &str, query: &str, api_keys: Value) -> Resul
             }
         }
         "games" => {
-            let mut u = Url::parse("https://store.steampowered.com/api/storesearch/").unwrap();
-            u.query_pairs_mut().append_pair("term", q).append_pair("l", "english").append_pair("cc", "US");
-            let data: Value = client.get(u).send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
-            let items: Vec<Value> = data.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().take(10).map(|g| {
-                json!({
-                    "externalId": format!("steam-{}", g.get("id").and_then(|v| v.as_i64()).unwrap_or(0)),
-                    "category": "games",
-                    "title": g.get("name").and_then(|v| v.as_str()).unwrap_or("Untitled Game"),
-                    "subtitle": "Steam",
-                    "year": "",
-                    "coverUrl": g.get("tiny_image").and_then(|v| v.as_str()).unwrap_or(""),
-                    "description": "",
-                    "totalUnits": 0,
-                    "unitLabel": "hrs",
-                    "source": "Steam"
-                })
-            }).collect();
-            Ok(Value::Array(items))
-        }
-        "movies" | "tv" => {
-            let tmdb_key = api_keys.get("tmdbKey").and_then(|v| v.as_str()).unwrap_or("");
-            if tmdb_key.is_empty() {
-                return Err("Add your TMDB API key in Settings → Integrations to search Movies & TV.".to_string());
-            }
-            let kind = if category == "tv" { "tv" } else { "movie" };
-            let mut u = Url::parse(&format!("https://api.themoviedb.org/3/search/{kind}")).unwrap();
-            u.query_pairs_mut().append_pair("query", q);
-            let mut req = client.get(u);
-            if tmdb_key.starts_with("eyJ") {
-                req = req.bearer_auth(tmdb_key);
+            let rawg_key = api_keys.get("rawgKey").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !rawg_key.is_empty() {
+                let mut u = Url::parse("https://api.rawg.io/api/games").unwrap();
+                u.query_pairs_mut()
+                    .append_pair("key", rawg_key)
+                    .append_pair("search", q)
+                    .append_pair("page_size", "10");
+                let resp = client.get(u).send().await.map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    return Err(format!("RAWG API error (HTTP {})", resp.status().as_u16()));
+                }
+                let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+                let items: Vec<Value> = data
+                    .get("results")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|g| {
+                        let genres = g
+                            .get("genres")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.get("name").and_then(|n| n.as_str()))
+                                    .take(2)
+                                    .collect::<Vec<_>>()
+                                    .join(" · ")
+                            })
+                            .unwrap_or_default();
+                        let playtime = g
+                            .get("playtime")
+                            .and_then(|v| v.as_i64())
+                            .filter(|p| *p > 0)
+                            .unwrap_or(20);
+                        let rating_hint = g
+                            .get("rating")
+                            .and_then(|v| v.as_f64())
+                            .map(|r| (r * 2.0 * 10.0).round() / 10.0);
+                        json!({
+                            "externalId": format!("rawg-{}", g.get("id").and_then(|v| v.as_i64()).unwrap_or(0)),
+                            "category": "games",
+                            "title": g.get("name").and_then(|v| v.as_str()).unwrap_or("Untitled Game"),
+                            "subtitle": genres,
+                            "year": g.get("released").and_then(|v| v.as_str()).unwrap_or("").chars().take(4).collect::<String>(),
+                            "coverUrl": g.get("background_image").and_then(|v| v.as_str()).unwrap_or(""),
+                            "description": "",
+                            "totalUnits": playtime,
+                            "unitLabel": "hrs",
+                            "ratingHint": rating_hint,
+                            "source": "RAWG"
+                        })
+                    })
+                    .collect();
+                Ok(Value::Array(items))
             } else {
-                req = req.query(&[("api_key", tmdb_key)]);
+                // Fallback: Steam Store public search API (works out-of-the-box with no key)
+                let mut u = Url::parse("https://store.steampowered.com/api/storesearch/").unwrap();
+                u.query_pairs_mut().append_pair("term", q).append_pair("l", "english").append_pair("cc", "US");
+                let data: Value = client.get(u).send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
+                let items: Vec<Value> = data.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().take(10).map(|g| {
+                    let app_id = g.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    json!({
+                        "externalId": format!("steam-{app_id}"),
+                        "category": "games",
+                        "title": g.get("name").and_then(|v| v.as_str()).unwrap_or("Untitled Game"),
+                        "subtitle": "PC / Steam",
+                        "year": "",
+                        "coverUrl": format!("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900.jpg"),
+                        "description": "",
+                        "totalUnits": 20,
+                        "unitLabel": "hrs",
+                        "source": "Steam"
+                    })
+                }).collect();
+                Ok(Value::Array(items))
             }
-            let data: Value = req.send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
-            let items: Vec<Value> = data.get("results").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().take(10).map(|r| {
-                let title = r.get("title").or_else(|| r.get("name")).and_then(|v| v.as_str()).unwrap_or("Untitled");
-                let date = r.get("release_date").or_else(|| r.get("first_air_date")).and_then(|v| v.as_str()).unwrap_or("");
-                let cover = r.get("poster_path").and_then(|v| v.as_str())
-                    .map(|p| format!("https://image.tmdb.org/t/p/w500{p}"))
-                    .unwrap_or_default();
-                json!({
-                    "externalId": format!("tmdb-{kind}-{}", r.get("id").and_then(|v| v.as_i64()).unwrap_or(0)),
-                    "category": category,
-                    "title": title,
-                    "subtitle": if kind == "tv" { "TV Series" } else { "Movie" },
-                    "year": date.chars().take(4).collect::<String>(),
-                    "coverUrl": cover,
-                    "description": r.get("overview").and_then(|v| v.as_str()).unwrap_or("").chars().take(320).collect::<String>(),
-                    "totalUnits": 0,
-                    "unitLabel": if kind == "tv" { "eps" } else { "min" },
-                    "ratingHint": r.get("vote_average").and_then(|v| v.as_f64()),
-                    "source": "TMDB"
+        }
+        "movies-tv" | "movies" | "tv" => {
+            let tmdb_key = api_keys.get("tmdbKey").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if tmdb_key.is_empty() {
+                return Err("Add your TMDB API key in Settings → API Integrations to search Movies & TV.".to_string());
+            }
+            let is_bearer = tmdb_key.len() > 45;
+            let mut u = Url::parse("https://api.themoviedb.org/3/search/multi").unwrap();
+            u.query_pairs_mut()
+                .append_pair("query", q)
+                .append_pair("include_adult", "false");
+            if !is_bearer {
+                u.query_pairs_mut().append_pair("api_key", tmdb_key);
+            }
+            let mut req = client.get(u);
+            if is_bearer {
+                req = req.bearer_auth(tmdb_key);
+            }
+            let resp = req.send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("TMDB API error (HTTP {})", resp.status().as_u16()));
+            }
+            let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let items: Vec<Value> = data
+                .get("results")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| {
+                    matches!(
+                        r.get("media_type").and_then(|v| v.as_str()),
+                        Some("movie") | Some("tv")
+                    )
                 })
-            }).collect();
+                .take(10)
+                .map(|r| {
+                    let media_type = r.get("media_type").and_then(|v| v.as_str()).unwrap_or("movie");
+                    let is_tv = media_type == "tv";
+                    let title = r.get("title").or_else(|| r.get("name")).and_then(|v| v.as_str()).unwrap_or("Untitled");
+                    let date = r.get("release_date").or_else(|| r.get("first_air_date")).and_then(|v| v.as_str()).unwrap_or("");
+                    let cover = r.get("poster_path").and_then(|v| v.as_str())
+                        .map(|p| format!("https://image.tmdb.org/t/p/w500{p}"))
+                        .unwrap_or_default();
+                    let rating_hint = r.get("vote_average").and_then(|v| v.as_f64())
+                        .map(|v| (v * 10.0).round() / 10.0);
+                    json!({
+                        "externalId": format!("tmdb-{media_type}-{}", r.get("id").and_then(|v| v.as_i64()).unwrap_or(0)),
+                        "category": "movies-tv",
+                        "title": title,
+                        "subtitle": if is_tv { "TV Series" } else { "Movie" },
+                        "year": date.chars().take(4).collect::<String>(),
+                        "coverUrl": cover,
+                        "description": r.get("overview").and_then(|v| v.as_str()).unwrap_or("").chars().take(320).collect::<String>(),
+                        "totalUnits": if is_tv { 12 } else { 1 },
+                        "unitLabel": if is_tv { "eps" } else { "film" },
+                        "ratingHint": rating_hint,
+                        "source": "TMDB"
+                    })
+                })
+                .collect();
             Ok(Value::Array(items))
         }
         _ => Ok(json!([])),
