@@ -1,36 +1,18 @@
-# Rust Cloud Starter
+# Potion (Rust / Tauri v2)
 
-Build and run Rust apps using **GitHub Codespaces** (coding) and **GitHub Actions** (Windows `.exe` builds)—with **0 MB of Rust or Visual Studio Build Tools** on your laptop.
+Your **Potion** liquid-glass local notes app, powered by a lightweight **Tauri v2 + Rust** backend instead of Electron + Node.js.
 
-## Quick Start
+## Zero Local Build Tools Needed
+GitHub Actions compiles the Windows `.exe` and NSIS installer automatically in the cloud whenever you push to `main`.
 
-### 1. Push this project to GitHub
-Create a new empty repository on [github.com/new](https://github.com/new), then run:
+### Download Your Build
+1. Open the [Actions tab](https://github.com/Nilanjan-Singha/rust-cloud-starter/actions).
+2. Click the latest **Build Potion (Tauri v2 + Rust)** run.
+3. Under **Artifacts**, download **`Potion-Rust-Windows`** (`potion-rust.exe` and the NSIS setup installer).
 
-```powershell
-cd d:\antigravity-projects\rust-cloud-starter
-git remote add origin https://github.com/<YOUR_USERNAME>/<YOUR_REPO>.git
-git branch -M main
-git push -u origin main
-```
+### What's Ported to Rust (`src-tauri/src/`)
+- **`lib.rs`**: Vault config & auto-fallback, folder/note CRUD, trash & archive buckets (`manifest.json`), full-text search (strips `<!-- potion-blocks: ... -->`), cloud folder detection (OneDrive / Google Drive), reveal in Explorer, GitHub update checker/downloader/installer, and frameless window controls.
+- **`services.rs`**: Link metadata & article extraction, media search (AniList, OpenLibrary, Google Books, Steam, TMDB), and multi-provider AI chat with tool calling (OpenAI, Claude, Gemini, OpenRouter, Custom/Ollama).
+- **`src/adapters/tauriAdapter.ts`**: Drop-in `PotionAPI` adapter for Tauri v2 (`invoke` + `listen`).
 
-### 2. Code in GitHub Codespaces (free 60 hrs/month)
-1. Open your repo on GitHub.
-2. Click **Code** → **Codespaces** → **Create codespace on main**.
-3. Wait ~1 minute for the container to boot (Rust, `rust-analyzer`, `clippy`, and `cargo` come pre-installed).
-4. In the Codespace terminal, run:
-   ```bash
-   cargo run
-   cargo run -- YourName
-   cargo test
-   ```
-
-### 3. Download your Windows `.exe` from GitHub Actions
-Every time you push to `main` (or manually run the workflow):
-1. Go to the **Actions** tab on GitHub.
-2. Click the latest **Build Rust App** run.
-3. Scroll down to **Artifacts** and download **`rust-cloud-starter-windows`**.
-4. Unzip it and run `rust-cloud-starter.exe` on your Windows laptop!
-
-## Adding Crates
-Edit `Cargo.toml` or run `cargo add <crate-name>` inside your Codespace, then commit & push. GitHub Actions caches dependencies automatically so rebuilds stay fast.
+> Your original Electron project at `d:\antigravity-projects\potion` was left untouched.
