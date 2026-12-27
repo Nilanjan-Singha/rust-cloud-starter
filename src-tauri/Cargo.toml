@@ -22,3 +22,10 @@ tokio = { version = "1", features = ["fs", "io-util", "sync", "time"] }
 dirs = "6"
 futures-util = "0.3"
 url = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -51,7 +51,6 @@ import type { PotionReminder } from './components/RemindersView';
 import { CurationView } from './components/CurationView';
 import type { SettingsSection } from './components/SettingsModal';
 import { VoiceOrb } from './components/VoiceOrb';
-import { SplashScreen } from './components/SplashScreen';
 import { computeTitleMatchScore, getActiveAiTools } from './utils/aiTools';
 import { extractActiveCanvasContext, retrieveVaultContext } from './utils/vaultRag';
 import {
@@ -678,43 +677,12 @@ export const App: React.FC = () => {
     [api, tabs, config.vaultPath, makeTabFromRead, refreshTree]
   );
 
-  // Initial boot: load config, vault tree, fonts, and ALL lazy view/canvas chunks behind the splash screen
+  // Initial boot: load config and vault tree without blocking on unused lazy chunks
   useEffect(() => {
     const unsub = api.onWindowState((s) => setMaximized(s.maximized));
     let cancelled = false;
 
-    const preloadChunksPromise = Promise.allSettled([
-      import('./components/NoteCanvas'),
-      import('./components/HomeView'),
-      import('./components/TasksView'),
-      import('./components/CalendarView'),
-      import('./components/RemindersView'),
-      import('./components/FocusView'),
-      import('./components/TrackerView'),
-      import('./components/ConnectionsView'),
-      import('./components/LibraryView'),
-      import('./components/RightInspector'),
-      import('./components/FloatingDock'),
-      import('./components/WhiteboardCanvas'),
-      import('./components/DatabaseCanvas'),
-      import('./components/MoodboardCanvas'),
-      import('./components/ReaderCanvas'),
-      import('./components/KanbanCanvas'),
-      import('./components/SettingsModal'),
-      import('./components/CommandPalette'),
-      import('./components/AiChatDrawer'),
-    ]);
-
-    const fontsPromise =
-      typeof document !== 'undefined' && document.fonts?.ready
-        ? Promise.race([
-            document.fonts.ready,
-            new Promise((resolve) => window.setTimeout(resolve, 1500)),
-          ])
-        : Promise.resolve();
-
     (async () => {
-      setSplashStatus('Loading workspace…');
       const loaded = await api.getConfig();
       if (cancelled) return;
       const cachedLayout = readCachedLayoutMode();
@@ -745,6 +713,7 @@ export const App: React.FC = () => {
         setShowOnboarding(true);
       }
 
+      let hasInitialTab = false;
       if (activeVaultPath) {
         const t = await api.listTree();
         if (cancelled) return;
@@ -757,30 +726,13 @@ export const App: React.FC = () => {
           const firstTab = makeTabFromRead(first, activeVaultPath, res);
           setTabs([firstTab]);
           setActiveTabPath(first);
+          hasInitialTab = true;
         }
       }
 
-      setSplashStatus('Preloading views & canvases…');
-      await Promise.all([preloadChunksPromise, fontsPromise]);
-      if (cancelled) return;
-
-      // Mount core keep-alive views behind the splash screen so first switch has zero flash or lag
-      setVisitedViews(
-        new Set<WorkspaceView>([
-          'curation',
-          'all-docs',
-          'tasks',
-          'calendar',
-          'focus',
-          'tracker',
-          'reminders',
-          'editor',
-        ])
-      );
-      setSplashStatus('Preparing interface…');
+      // Mount only the initial active view on boot so WebView2 RAM stays low
+      setVisitedViews(new Set<WorkspaceView>([hasInitialTab ? 'editor' : 'curation']));
       setReady(true);
-      setSplashStatus('Ready');
-      setSplashReady(true);
     })();
     return () => {
       cancelled = true;

@@ -1216,10 +1216,36 @@ fn potion_window_control(window: WebviewWindow, action: String) -> Value {
     json!({ "maximized": window.is_maximized().unwrap_or(false) })
 }
 
+#[tauri::command]
+fn potion_show_window(window: WebviewWindow) {
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-features=msWebOOUI,msPdfOOUI,MediaRouter,HardwareMediaKeyHandling",
+        );
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                if let Some(win) = handle.get_webview_window("main") {
+                    if !win.is_visible().unwrap_or(true) {
+                        let _ = win.show();
+                    }
+                }
+            });
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Resized(_) = event {
                 let maximized = window.is_maximized().unwrap_or(false);
@@ -1259,6 +1285,7 @@ pub fn run() {
             potion_download_update,
             potion_install_update,
             potion_window_control,
+            potion_show_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Potion");
